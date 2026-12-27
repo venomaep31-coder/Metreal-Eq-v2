@@ -9,6 +9,8 @@ using Stereo = juce::dsp::ProcessorDuplicator<Filter, juce::dsp::IIR::Coefficien
 static const float bandFreq[5] = { 200, 450, 1000, 2800, 5000 };
 static const char* bandName[5] = { "Mud 200", "LowMid 450", "Body 1k", "UpMid 2.8k", "Bite 5k" };
 
+#include "UI.h"
+
 static APVTS::ParameterLayout layout()
 {
     APVTS::ParameterLayout l;
@@ -28,6 +30,22 @@ static APVTS::ParameterLayout layout()
     add("out", "Output", -24, 24, 0);
     l.add(std::make_unique<juce::AudioParameterChoice>(juce::ParameterID{ "mode", 1 }, "Mode",
           juce::StringArray{ "Tape", "Tube", "Console", "Grit" }, 0));
+    for (int i = 0; i < 5; ++i) {
+        auto n = juce::String(i);
+        l.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{ "f" + n, 1 }, "Freq " + n,
+              juce::NormalisableRange<float>(20, 20000, 1, 0.25f), bandFreq[i]));
+        add("q" + n, "Q " + n, 0.1f, 10, 1);
+        add("t" + n, "Thresh " + n, -60, 0, -24);
+        add("r" + n, "Ratio " + n, 1, 8, 1);
+        add("a" + n, "Attack " + n, 0.1f, 100, 10);
+        add("l" + n, "Release " + n, 10, 500, 120);
+        l.add(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{ "m" + n, 1 }, "Expand " + n, false));
+    }
+    add("airf", "Air Focus", 10000, 18000, 12000); add("silk", "De-Harsh", 0, 100, 40);
+    add("duck", "Dyn Duck", 0, 100, 50); add("mid", "Mid Air", 0, 100, 0); add("midf", "Presence", 2500, 8000, 4000);
+    add("tone", "Tone", -100, 100, 0); add("harm", "Harmonics", 0, 100, 0); add("touch", "Touch", 0, 100, 0);
+    l.add(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{ "auto", 1 }, "Auto Gain", false));
+    l.add(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{ "lim", 1 }, "Limiter", true));
     return l;
 }
 
@@ -39,65 +57,13 @@ static float shape(int mode, float x)
     return std::tanh(x);
 }
 
-class Editor : public juce::AudioProcessorEditor
-{
-public:
-    Editor(juce::AudioProcessor& p, APVTS& s) : AudioProcessorEditor(p)
-    {
-        look.setColour(juce::Slider::rotarySliderFillColourId, juce::Colour(0xff5ec8ff));
-        look.setColour(juce::Slider::rotarySliderOutlineColourId, juce::Colour(0xff293341));
-        look.setColour(juce::Slider::thumbColourId, juce::Colour(0xffb8c2cc));
-        setLookAndFeel(&look);
-        for (auto* param : p.getParameters())
-        {
-            auto* rp = dynamic_cast<juce::RangedAudioParameter*>(param);
-            if (rp == nullptr || rp->paramID == "mode") continue;
-            auto* k = knobs.add(new juce::Slider(juce::Slider::RotaryHorizontalVerticalDrag, juce::Slider::TextBoxBelow));
-            auto* t = labels.add(new juce::Label({}, rp->getName(32)));
-            t->setJustificationType(juce::Justification::centred);
-            addAndMakeVisible(k);
-            addAndMakeVisible(t);
-            links.add(new APVTS::SliderAttachment(s, rp->paramID, *k));
-        }
-        mode.addItemList({ "Tape", "Tube", "Console", "Grit" }, 1);
-        addAndMakeVisible(mode);
-        modeLink = std::make_unique<APVTS::ComboBoxAttachment>(s, "mode", mode);
-        setSize(840, 430);
-    }
-    ~Editor() override { setLookAndFeel(nullptr); }
-    void paint(juce::Graphics& g) override
-    {
-        g.fillAll(juce::Colour(0xff181e26));
-        g.setColour(juce::Colour(0xff5ec8ff));
-        g.setFont(juce::Font(juce::FontOptions(22.0f, juce::Font::bold)));
-        g.drawText("METREAL EQ", 20, 10, 250, 30, juce::Justification::centredLeft);
-    }
-    void resized() override
-    {
-        mode.setBounds(getWidth() - 180, 12, 160, 26);
-        for (int i = 0; i < knobs.size(); ++i)
-        {
-            int x = (i % 7) * 120, y = 55 + (i / 7) * 180;
-            labels[i]->setBounds(x, y, 120, 20);
-            knobs[i]->setBounds(x + 10, y + 22, 100, 120);
-        }
-    }
-private:
-    juce::LookAndFeel_V4 look;
-    juce::OwnedArray<juce::Slider> knobs;
-    juce::OwnedArray<juce::Label> labels;
-    juce::OwnedArray<APVTS::SliderAttachment> links;
-    juce::ComboBox mode;
-    std::unique_ptr<APVTS::ComboBoxAttachment> modeLink;
-};
-
 class Metreal : public juce::AudioProcessor
 {
 public:
     Metreal() : AudioProcessor(BusesProperties()
                     .withInput("Input", juce::AudioChannelSet::stereo(), true)
                     .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-                state(*this, nullptr, "state", layout()) {}
+                state(*this, &shared.undo, "state", layout()) {}
 
     bool isBusesLayoutSupported(const BusesLayout& b) const override
     {
@@ -109,12 +75,13 @@ public:
     void prepareToPlay(double rate, int block) override
     {
         sr = rate;
-        maxBlock = juce::jmax(1, block);
+        maxBlock = juce::jlimit(1, 32, block);
         auto ch = (juce::uint32) getTotalNumOutputChannels();
         juce::dsp::ProcessSpec spec{ sr, (juce::uint32) maxBlock, ch };
         updateEq();
         *dc.state = Coef::makeHighPass(sr, 10.0f);
-        for (auto* f : { &cut, &shelf, &dc }) f->prepare(spec);
+        *tone.state = Coef::makeHighShelf(sr, 3000.0f, 0.707f, 1.0f);
+        for (auto* f : { &cut, &shelf, &dc, &tone }) f->prepare(spec);
         for (auto& f : bands) f.prepare(spec);
         for (int c = 0; c < 2; ++c)
         {
@@ -128,6 +95,8 @@ public:
         os->initProcessing((size_t) maxBlock);
         setLatencySamples((int) os->getLatencyInSamples());
         env = 0;
+        for (int i = 0; i < 5; ++i) { det[i].reset(); denv[i] = 0; }
+        for (auto& f : midF) f.reset();
     }
     void releaseResources() override {}
 
@@ -142,7 +111,7 @@ public:
         }
     }
 
-    juce::AudioProcessorEditor* createEditor() override { return new Editor(*this, state); }
+    juce::AudioProcessorEditor* createEditor() override { return new Editor(*this, state, shared); }
     bool hasEditor() const override { return true; }
     const juce::String getName() const override { return "METREAL EQ"; }
     bool acceptsMidi() const override { return false; }
@@ -163,15 +132,23 @@ public:
     }
 
 private:
-    float val(const juce::String& id) const { return state.getRawParameterValue(id)->load(); }
+    float val(juce::StringRef id) const { return state.getRawParameterValue(id)->load(); }
     static float db(float v) { return juce::Decibels::decibelsToGain(v); }
+
+    struct bid {
+        char c[3];
+        bid(char a, int i) : c{ a, (char) ('0' + i), 0 } {}
+        operator juce::StringRef() const { return c; }
+    };
 
     void updateEq()
     {
-        static const juce::String ids[5] = { "b0", "b1", "b2", "b3", "b4" };
         *cut.state = Coef::makeHighPass(sr, val("cut"));
-        for (int i = 0; i < 5; ++i)
-            *bands[i].state = Coef::makePeakFilter(sr, bandFreq[i], 1.0f, db(val(ids[i])));
+        for (int i = 0; i < 5; ++i) {
+            const float f = juce::jmin(val(bid('f', i)), (float) sr * 0.45f), q = val(bid('q', i));
+            *det[i].coefficients = Coef::makeBandPass(sr, f, q);
+            *bands[i].state = Coef::makePeakFilter(sr, f, q, db(val(bid('b', i)) + shared.dyn[i].load()));
+        }
         *shelf.state = Coef::makeHighShelf(sr, juce::jmin(12000.0, sr * 0.4), 0.707f, db(val("shelf")));
     }
 
@@ -179,8 +156,25 @@ private:
     {
         const int ch = (int) block.getNumChannels(), n = (int) block.getNumSamples();
         juce::dsp::ProcessContextReplacing<float> ctx(block);
-        updateEq();
         block.multiplyBy(db(val("in")));
+        float inPeak = 0, inE = 0;
+        for (int i = 0; i < n; ++i) {
+            const float x = block.getSample(0, i);
+            inPeak = juce::jmax(inPeak, std::abs(x));
+            inE += x * x;
+            for (int b = 0; b < 5; ++b) {
+                const float d = std::abs(det[b].processSample(x));
+                const float ms = val(bid(d > denv[b] ? 'a' : 'l', b));
+                denv[b] = d + std::exp(-1.0f / (float) (ms * 0.001 * sr)) * (denv[b] - d);
+            }
+        }
+        for (int b = 0; b < 5; ++b) {
+            const float over = juce::jmax(0.0f, juce::Decibels::gainToDecibels(denv[b]) - val(bid('t', b)));
+            const float d = juce::jmin(12.0f, over * (1.0f - 1.0f / val(bid('r', b))));
+            shared.dyn[b] = val(bid('m', b)) > 0.5f ? d : -d;
+        }
+        shared.inPk = juce::jmax(shared.inPk.load(), inPeak);
+        updateEq();
         cut.process(ctx);
         for (auto& f : bands) f.process(ctx);
         shelf.process(ctx);
@@ -203,10 +197,17 @@ private:
         }
 
         // Drive and exciter at 4x oversampling
+        for (auto& f : midF) *f.coefficients = Coef::makeBandPass(sr * 4, val("midf"), 1.0f);
+        for (auto& f : exHigh) *f.coefficients = Coef::makeHighPass(sr * 4, juce::jmin(val("airf"), (float) sr * 0.45f));
+        const float sib01 = juce::jlimit(0.0f, 1.0f, (juce::Decibels::gainToDecibels(env) - thr) / 12.0f);
+        const float duck = db(-9.0f * sib01 * val("duck") / 100.0f);
+        const float silk = 1.0f - std::exp(-juce::MathConstants<float>::twoPi * (20000.0f - 80.0f * val("silk")) / (float) (sr * 4));
+        const float mid = val("mid") / 100.0f, bias = val("harm") * 0.004f;
+        lvl += 0.02f * (inPeak - lvl);
         auto up = os->processSamplesUp(block);
         const int mode = (int) val("mode");
         const float drive = val("drive") / 100.0f, air = val("air") / 100.0f;
-        const float gain = 1.0f + drive * 7.0f;
+        const float gain = (1.0f + drive * 7.0f) * juce::jlimit(0.5f, 2.0f, 1.0f + val("touch") / 100.0f * 2.0f * (lvl - 0.25f));
         const float comp = 0.25f / shape(mode, gain * 0.25f);   // level match at -12 dBFS
         const float mix = val("mix") / 100.0f * juce::jmin(1.0f, drive * 10.0f);
         for (int c = 0; c < ch; ++c)
@@ -215,13 +216,24 @@ private:
             for (size_t i = 0; i < up.getNumSamples(); ++i)
             {
                 const float x = d[i];
-                const float y = x + mix * (shape(mode, gain * x) * comp - x);
+                const float y = x + mix * ((shape(mode, gain * x + bias) - shape(mode, bias)) * comp - x);
                 const float h = exHigh[c].processSample(std::tanh(3.0f * exLow[c].processSample(y)));
-                d[i] = y + air * 0.5f * h;
+                silkZ[c] += silk * (h - silkZ[c]);
+                d[i] = y + air * 0.5f * duck * silkZ[c] + mid * 0.3f * std::tanh(3.0f * midF[c].processSample(y));
             }
         }
         os->processSamplesDown(block);
         dc.process(ctx);
+        *tone.state = Coef::makeHighShelf(sr, 3000.0f, 0.707f, db(val("tone") * 0.06f));
+        tone.process(ctx);
+
+        float outE = 0;
+        for (int i = 0; i < n; ++i) outE += block.getSample(0, i) * block.getSample(0, i);
+        inSq += 0.002f * (inE / n - inSq);
+        outSq += 0.002f * (outE / n - outSq);
+        const float match = val("auto") > 0.5f && inSq > 1.0e-6f && outSq > 1.0e-6f
+                          ? juce::jlimit(0.25f, 4.0f, std::sqrt(inSq / outSq)) : 1.0f;
+        block.multiplyBy(match);
 
         // Output trim and soft safety clip (ceiling -1 dBFS)
         const float out = db(val("out")), ceil = db(-1.0f), knee = ceil * 0.8f;
@@ -232,17 +244,29 @@ private:
             {
                 float x = d[i] * out;
                 const float a = std::abs(x);
-                if (a > knee) x = std::copysign(knee + (ceil - knee) * std::tanh((a - knee) / (ceil - knee)), x);
+                if (val("lim") > 0.5f && a > knee) x = std::copysign(knee + (ceil - knee) * std::tanh((a - knee) / (ceil - knee)), x);
                 d[i] = x;
             }
         }
+        float outPeak = 0;
+        for (int i = 0; i < n; ++i) {
+            const float x = block.getSample(0, i);
+            outPeak = juce::jmax(outPeak, std::abs(x));
+            const int p = shared.pos.load();
+            shared.ring[p] = x;
+            shared.pos = (p + 1) & 2047;
+        }
+        shared.outPk = juce::jmax(shared.outPk.load(), outPeak);
     }
 
+    Shared shared;
     APVTS state;
     double sr = 44100;
     int maxBlock = 512;
     float env = 0;
-    Stereo cut, shelf, dc, bands[5];
+    Stereo cut, shelf, dc, tone, bands[5];
+    Filter det[5], midF[2];
+    float denv[5] = {}, inSq = 0, outSq = 0, lvl = 0.25f, silkZ[2] = {};
     Filter sib[2], exLow[2], exHigh[2];
     std::unique_ptr<juce::dsp::Oversampling<float>> os;
 };
